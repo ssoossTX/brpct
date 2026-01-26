@@ -28,7 +28,12 @@ TELEGRAM_API = f'https://api.telegram.org/bot{TOKEN}'
 CB_MAP_FILE = os.path.join(DATA_DIR, 'callback_map.json')
 import hashlib
 import asyncio
-import aiohttp
+try:
+    import aiohttp
+    AIOHTTP_AVAILABLE = True
+except Exception:
+    aiohttp = None
+    AIOHTTP_AVAILABLE = False
 
 # optional S3 integration (sync and async)
 try:
@@ -400,6 +405,9 @@ def answer_callback_query(callback_query_id: str, text: str = None, show_alert: 
 
 # --- async telegram helpers (aiohttp) ---
 async def async_send_message(chat_id: int, text: str, reply_markup: Dict = None):
+    if not AIOHTTP_AVAILABLE:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, send_message, chat_id, text, reply_markup)
     url = TELEGRAM_API + '/sendMessage'
     payload = {'chat_id': chat_id, 'text': text}
     if reply_markup:
@@ -413,8 +421,10 @@ async def async_send_message(chat_id: int, text: str, reply_markup: Dict = None)
     except Exception as e:
         print(f'async_send_message exception: {e}')
 
-
 async def async_send_document(chat_id: int, path: str, caption: str = ''):
+    if not AIOHTTP_AVAILABLE:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, send_document, chat_id, path, caption)
     url = TELEGRAM_API + '/sendDocument'
     try:
         async with aiohttp.ClientSession() as session:
@@ -434,8 +444,10 @@ async def async_send_document(chat_id: int, path: str, caption: str = ''):
     except Exception as e:
         print(f'async_send_document exception: {e}')
 
-
 async def async_send_photo(chat_id: int, photo: str, caption: str = ''):
+    if not AIOHTTP_AVAILABLE:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, send_photo, chat_id, photo, caption)
     url = TELEGRAM_API + '/sendPhoto'
     try:
         async with aiohttp.ClientSession() as session:
@@ -460,8 +472,10 @@ async def async_send_photo(chat_id: int, photo: str, caption: str = ''):
     except Exception as e:
         print(f'async_send_photo exception: {e}')
 
-
 async def async_edit_message_text(chat_id: int, message_id: int, text: str, reply_markup: Dict = None):
+    if not AIOHTTP_AVAILABLE:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, edit_message_text, chat_id, message_id, text, reply_markup)
     url = TELEGRAM_API + '/editMessageText'
     payload = {'chat_id': chat_id, 'message_id': message_id, 'text': text}
     if reply_markup:
@@ -475,8 +489,10 @@ async def async_edit_message_text(chat_id: int, message_id: int, text: str, repl
     except Exception as e:
         print(f'async_edit_message_text exception: {e}')
 
-
 async def async_answer_callback_query(callback_query_id: str, text: str = None, show_alert: bool = False):
+    if not AIOHTTP_AVAILABLE:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, answer_callback_query, callback_query_id, text, show_alert)
     url = TELEGRAM_API + '/answerCallbackQuery'
     payload = {'callback_query_id': callback_query_id}
     if text:
@@ -490,7 +506,6 @@ async def async_answer_callback_query(callback_query_id: str, text: str = None, 
                     print(f'async_answer_callback_query failed: status={resp.status} body={body}')
     except Exception as e:
         print(f'async_answer_callback_query exception: {e}')
-
 
 def get_courses_from_schedules():
     schedules = load_schedules()
