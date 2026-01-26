@@ -606,9 +606,10 @@ def save_schedules(sch):
             pass
 
 
-def notify_subscribers(parsed, key, owner_user_id=None):
+async def notify_subscribers(parsed, key, owner_user_id=None):
+    loop = asyncio.get_running_loop()
     # parsed: the parsed schedule dict for a single date/course key
-    subs = load_subscriptions()
+    subs = await loop.run_in_executor(None, load_subscriptions)
     groups = parsed.get('groups', {})
     sent = 0
     # collect missing-group info for admin summary: {short_group: [uids...]}
@@ -625,7 +626,7 @@ def notify_subscribers(parsed, key, owner_user_id=None):
                 rows = groups[g]
                 text_out = f'Обновлено расписание {short_g} ({key}):\n' + '\n'.join(format_row(r) for r in rows if r)
                 try:
-                    send_message(uid, text_out)
+                    await async_send_message(uid, text_out)
                     sent += 1
                 except Exception as e:
                     print(f'notify send to {uid} failed: {e}')
@@ -636,24 +637,24 @@ def notify_subscribers(parsed, key, owner_user_id=None):
                     "либо же произошла ошибка на стороне бота, пожалуйста сообщите об ошибке если она произошла командой /rep сообщение"
                 )
                 try:
-                    send_message(uid, user_msg)
+                    await async_send_message(uid, user_msg)
                     sent += 1
                     missing.setdefault(short_g, []).append(uid)
                 except Exception as e:
                     print(f'notify (missing) send to {uid} failed: {e}')
             # always throttle between messages
             try:
-                time.sleep(MESSAGE_DELAY)
+                await asyncio.sleep(MESSAGE_DELAY)
             except Exception:
                 pass
     # уведомить владельца о результате и приложить сводку по отсутствующим группам
     if owner_user_id:
-        send_message(owner_user_id, f'Авто-рассылка завершена. Сообщений отправлено: {sent}')
+        await async_send_message(owner_user_id, f'Авто-рассылка завершена. Сообщений отправлено: {sent}')
         if missing:
             parts = [f"{g} ({len(uids)} подпис.)" for g, uids in missing.items()]
             summary = 'Не найдено расписаний для групп: ' + ', '.join(parts)
             try:
-                send_message(owner_user_id, summary)
+                await async_send_message(owner_user_id, summary)
             except Exception:
                 print('failed to send missing-groups summary to owner')
     return sent
@@ -751,70 +752,96 @@ def get_latest_original_path() -> Optional[str]:
 
 # --- processing updates ---
 
-def handle_document_message(update: Dict[str, Any]):
+async def handle_document_message(update: Dict[str, Any]):
+    loop = asyncio.get_running_loop()
     message = update.get('message')
     if not message:
         return
     from_user = message.get('from', {})
     user_id = from_user.get('id')
     if user_id != OWNER_ID:
-        send_message(user_id, 'Только владелец может загружать расписание.')
+        await async_send_message(user_id, 'Только владелец может загружать расписание.')
         return
     doc = message.get('document')
     if not doc:
-        send_message(user_id, 'Документ не найден.')
+        await async_send_message(user_id, 'Документ не найден.')
         return
     file_id = doc['file_id']
-    # get file path
-    r = requests.get(f'{TELEGRAM_API}/getFile', params={'file_id': file_id}).json()
-    file_path = r['result']['file_path']
-    file_url = f'https://api.telegram.org/file/bot{TOKEN}/{file_path}'
-    local_path = os.path.join(ORIGINALS_DIR, os.path.basename(file_path))
-    r2 = requests.get(file_url)
-    with open(local_path, 'wb') as f:
-        f.write(r2.content)
+
+    # get file path via aiohttp
+    try:
+        if AIOHTTP_AVAILABLE:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(f'{TELEGRAM_API}/getFile', params={'file_id': file_id}, timeout=10) as resp:
+                    data = await resp.json()
+        else:
+            import requests
+            data = requests.get(f'{TELEGRAM_API}/getFile', params={'file_id': file_id}).json()
+        file_path = data['result']['file_path']
+        file_url = f'https://api.telegram.org/file/bot{TOKEN}/{file_path}'
+        local_path = os.path.join(ORIGINALS_DIR, os.path.basename(file_path))
+        # download file
+        if AIOHTTP_AVAILABLE:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(file_url, timeout=30) as fresp:
+                    content = await fresp.read()
+            await loop.run_in_executor(None, lambda: open(local_path, 'wb').write(content))
+        else:
+            import requests
+            r2 = requests.get(file_url)
+            with open(local_path, 'wb') as f:
+                f.write(r2.content)
+    except Exception as e:
+        print(f'document download failed: {e}')
+        await async_send_message(user_id, 'Не удалось скачать документ')
+        return
 
     # parse (импортируем parser тут, чтобы не требовать pandas при инициализации функции)
     try:
         from parser import parse_schedule, save_json
     except Exception as e:
         print(f'parser import failed: {e}')
-        send_message(user_id, 'Не удалось распарсить файл: отсутствуют зависимости на сервисе. Попросите администратора задеплоить функцию с зависимостями.')
+        await async_send_message(user_id, 'Не удалось распарсить файл: отсутствуют зависимости на сервисе. Попросите администратора задеплоить функцию с зависимостями.')
         return
 
     try:
-        parsed = parse_schedule(local_path)
+        parsed = await loop.run_in_executor(None, lambda: __import__('parser').parse_schedule(local_path))
     except Exception as e:
         print(f'parse_schedule failed: {e}')
-        send_message(user_id, f'Ошибка при парсинге файла: {e}')
+        await async_send_message(user_id, f'Ошибка при парсинге файла: {e}')
         return
 
     # сохраняем локально
-    schedules = load_schedules()
+    schedules = await loop.run_in_executor(None, load_schedules)
     # используем только дату как ключ, чтобы не дублировать курс (курсы указаны в названиях групп)
     key = f"{parsed.get('date')}"
     schedules[key] = parsed
-    save_schedules(schedules)
+    await loop.run_in_executor(None, save_schedules, schedules)
 
     # загрузить оригинал и JSON в bucket
     if S3_ENABLED:
         try:
-            upload_file(BUCKET, f'originals/{os.path.basename(local_path)}', local_path)
-            upload_json(BUCKET, f'schedules/{key}.json', parsed)
+            if S3_ASYNC_AVAILABLE:
+                await upload_file_async(BUCKET, f'originals/{os.path.basename(local_path)}', local_path)
+                await upload_json_async(BUCKET, f'schedules/{key}.json', parsed)
+            else:
+                await loop.run_in_executor(None, upload_file, BUCKET, f'originals/{os.path.basename(local_path)}', local_path)
+                await loop.run_in_executor(None, upload_json, BUCKET, f'schedules/{key}.json', parsed)
         except Exception:
             pass
 
-    send_message(user_id, f'Файл принят и распарсен: {key}. Групп: {len(parsed.get("groups",{}))}')
+    await async_send_message(user_id, f'Файл принят и распарсен: {key}. Групп: {len(parsed.get("groups",{}))}')
 
     # автоматически уведомляем подписчиков для загруженных групп (best-effort)
     try:
-        notify_subscribers(parsed, key, user_id)
+        await notify_subscribers(parsed, key, user_id)
     except Exception as e:
         print(f'notify_subscribers failed: {e}')
 
 
-def handle_photo_message(update: Dict[str, Any]):
+async def handle_photo_message(update: Dict[str, Any]):
     """Owner-only: send photo to all known users by using incoming photo file_id and caption starting with /m"""
+    loop = asyncio.get_running_loop()
     message = update.get('message')
     if not message:
         return
@@ -828,7 +855,7 @@ def handle_photo_message(update: Dict[str, Any]):
         return
     photos = message.get('photo', [])
     if not photos:
-        send_message(user_id, 'Фото не найдено.')
+        await async_send_message(user_id, 'Фото не найдено.')
         return
     # take largest photo
     photo_obj = photos[-1]
@@ -837,9 +864,9 @@ def handle_photo_message(update: Dict[str, Any]):
     msg_body = ''
     if len(parts) > 1:
         msg_body = parts[1].strip().strip('"')
-    users = load_users()
+    users = await loop.run_in_executor(None, load_users)
     if not users:
-        send_message(user_id, 'Нет известных пользователей для рассылки')
+        await async_send_message(user_id, 'Нет известных пользователей для рассылки')
         return
     sent = 0
     failed = []
@@ -852,16 +879,16 @@ def handle_photo_message(update: Dict[str, Any]):
         if uid == OWNER_ID:
             continue
         try:
-            send_photo(uid, photo_id, caption=msg_body)
+            await async_send_photo(uid, photo_id, caption=msg_body)
             sent += 1
         except Exception as e:
             print(f'mass photo send to {uid} failed: {e}')
             failed.append(uid_str)
         try:
-            time.sleep(MESSAGE_DELAY)
+            await asyncio.sleep(MESSAGE_DELAY)
         except Exception:
             pass
-    send_message(user_id, f'Рассылка завершена. Отправлено: {sent}/{total}. Ошибки: {len(failed)}')
+    await async_send_message(user_id, f'Рассылка завершена. Отправлено: {sent}/{total}. Ошибки: {len(failed)}')
 
 
 def find_group_in_schedules(group_query: str):
@@ -902,7 +929,8 @@ def format_row(row):
     return str(row)
 
 
-def handle_text_message(update: Dict[str, Any]):
+async def handle_text_message(update: Dict[str, Any]):
+    loop = asyncio.get_running_loop()
 
     message = update.get('message')
     if not message:
@@ -912,93 +940,93 @@ def handle_text_message(update: Dict[str, Any]):
     user_id = message['from']['id']
 
     if text.startswith('/start'):
-        courses = get_courses_from_schedules()
+        courses = await loop.run_in_executor(None, get_courses_from_schedules)
         if not courses:
-            send_message(chat_id, 'Расписаний нет. Попросите владельца загрузить файл.')
+            await async_send_message(chat_id, 'Расписаний нет. Попросите владельца загрузить файл.')
             return
         # build courses keyboard and prepend compact favorites rows (if any) so both appear in single message
-        kb = build_courses_keyboard(courses)
-        fav_kb = build_favorites_compact_for_user(user_id)
+        kb = await loop.run_in_executor(None, build_courses_keyboard, courses)
+        fav_kb = await loop.run_in_executor(None, build_favorites_compact_for_user, user_id)
         if fav_kb:
             # prepend favorite rows before course rows
             try:
                 kb['inline_keyboard'] = fav_kb['inline_keyboard'] + kb.get('inline_keyboard', [])
             except Exception:
                 pass
-        send_message(chat_id, 'Здравствуйте! Этот бот предназначен для просмотра расписания занятий или же подписку на оповещение о новом расписании. Выберите курс ниже:', reply_markup=kb)
+        await async_send_message(chat_id, 'Здравствуйте! Этот бот предназначен для просмотра расписания занятий или же подписку на оповещение о новом расписании. Выберите курс ниже:', reply_markup=kb)
         return
 
     if text.startswith('/favorites'):
-        favs = list_favorites(user_id)
+        favs = await loop.run_in_executor(None, list_favorites, user_id)
         if not favs:
-            send_message(chat_id, 'Избранное пусто')
+            await async_send_message(chat_id, 'Избранное пусто')
             return
-        kb = build_favorites_keyboard_for_user(user_id)
-        send_message(chat_id, 'Избранное:', reply_markup=kb)
+        kb = await loop.run_in_executor(None, build_favorites_keyboard_for_user, user_id)
+        await async_send_message(chat_id, 'Избранное:', reply_markup=kb)
         return
     if text.startswith('/list'):
-        groups = get_available_groups()
+        groups = await loop.run_in_executor(None, get_available_groups)
         if not groups:
-            send_message(chat_id, 'Расписаний нет. Попросите владельца загрузить файл.')
+            await async_send_message(chat_id, 'Расписаний нет. Попросите владельца загрузить файл.')
             return
-        send_message(chat_id, 'Доступные группы:\n' + '\n'.join(groups))
+        await async_send_message(chat_id, 'Доступные группы:\n' + '\n'.join(groups))
         return
     if text.startswith('/subscribe'):
         parts = text.split(maxsplit=1)
         if len(parts) == 1:
-            send_message(chat_id, 'Использование: /subscribe <группа>')
+            await async_send_message(chat_id, 'Использование: /subscribe <группа>')
             return
         group_q = parts[1]
-        key, name, rows = find_group_in_schedules(group_q)
+        key, name, rows = await loop.run_in_executor(None, find_group_in_schedules, group_q)
         if not name:
-            send_message(chat_id, 'Группа не найдена. Отправим оригинал файла и сообщение.')
+            await async_send_message(chat_id, 'Группа не найдена. Отправим оригинал файла и сообщение.')
             # отправить оригинал (локаль -> S3-фоллбек)
-            path = get_latest_original_path()
+            path = await loop.run_in_executor(None, get_latest_original_path)
             if path:
-                send_document(chat_id, path, caption='Оригинальный файл')
-            send_message(chat_id, 'Расписания вашей группы нету')
+                await async_send_document(chat_id, path, caption='Оригинальный файл')
+            await async_send_message(chat_id, 'Расписания вашей группы нету')
             return
-        subscribe(user_id, name)
-        send_message(chat_id, f'Подписка добавлена на {name}')
+        await loop.run_in_executor(None, subscribe, user_id, name)
+        await async_send_message(chat_id, f'Подписка добавлена на {name}')
         return
     if text.startswith('/unsubscribe'):
         parts = text.split(maxsplit=1)
         if len(parts) == 1:
-            send_message(chat_id, 'Использование: /unsubscribe <группа>')
+            await async_send_message(chat_id, 'Использование: /unsubscribe <группа>')
             return
         group_q = parts[1]
-        key, name, rows = find_group_in_schedules(group_q)
+        key, name, rows = await loop.run_in_executor(None, find_group_in_schedules, group_q)
         if not name:
-            send_message(chat_id, 'Группа не найдена.')
+            await async_send_message(chat_id, 'Группа не найдена.')
             return
-        unsubscribe(user_id, name)
-        send_message(chat_id, f'Отписан от {name}')
+        await loop.run_in_executor(None, unsubscribe, user_id, name)
+        await async_send_message(chat_id, f'Отписан от {name}')
         return
     if text.startswith('/get'):
         parts = text.split(maxsplit=1)
         if len(parts) == 1:
-            send_message(chat_id, 'Использование: /get <группа>')
+            await async_send_message(chat_id, 'Использование: /get <группа>')
             return
         group_q = parts[1]
-        key, name, rows = find_group_in_schedules(group_q)
+        key, name, rows = await loop.run_in_executor(None, find_group_in_schedules, group_q)
         if not name:
-            send_message(chat_id, 'Расписания вашей группы нету')
-            path = get_latest_original_path()
+            await async_send_message(chat_id, 'Расписания вашей группы нету')
+            path = await loop.run_in_executor(None, get_latest_original_path)
             if path:
-                send_document(chat_id, path, caption='Оригинальный файл')
+                await async_send_document(chat_id, path, caption='Оригинальный файл')
             return
         short_name = name.split(' (')[0]
         text_out = f'Расписание {short_name} ({key}):\n' + '\n'.join(format_row(r) for r in rows if r)
-        send_message(chat_id, text_out)
+        await async_send_message(chat_id, text_out)
         return
 
     if text.startswith('/rep'):
         parts = text.split(maxsplit=1)
         if len(parts) == 1 or not parts[1].strip():
-            send_message(chat_id, 'Использование: /rep "ваше сообщение" — отправит репорт владельцу бота')
+            await async_send_message(chat_id, 'Использование: /rep "ваше сообщение" — отправит репорт владельцу бота')
             return
         if OWNER_ID == 0:
-            send_message(chat_id, 'Невозможно отправить репорт — не задан OWNER_ID у бота.')
+            await async_send_message(chat_id, 'Невозможно отправить репорт — не задан OWNER_ID у бота.')
             return
         report_text = parts[1].strip().strip('"')
         from_user = message.get('from', {})
@@ -1007,26 +1035,26 @@ def handle_text_message(update: Dict[str, Any]):
         ts = (datetime.datetime.utcnow() + datetime.timedelta(hours=3)).strftime('%d.%m.%Y %H:%M:%S')
         report_msg = f'Новый репорт от {username} (id={sender_id})\nВремя: {ts} (UTC+3)\nТекст: {report_text}'
         try:
-            send_message(OWNER_ID, report_msg)
-            send_message(chat_id, 'Спасибо — ваш репорт отправлен владельцу.')
+            await async_send_message(OWNER_ID, report_msg)
+            await async_send_message(chat_id, 'Спасибо — ваш репорт отправлен владельцу.')
         except Exception as e:
             print(f'report send failed: {e}')
-            send_message(chat_id, 'Не удалось отправить репорт — попробуйте позже.')
+            await async_send_message(chat_id, 'Не удалось отправить репорт — попробуйте позже.')
         return
 
     if text.startswith('/m'):
         # owner-only: send message to all users who ever wrote to bot
         if user_id != OWNER_ID:
-            send_message(chat_id, 'Только владелец может использовать эту команду')
+            await async_send_message(chat_id, 'Только владелец может использовать эту команду')
             return
         parts = text.split(maxsplit=1)
         if len(parts) == 1 or not parts[1].strip():
-            send_message(chat_id, 'Использование: /m "ваше сообщение"')
+            await async_send_message(chat_id, 'Использование: /m "ваше сообщение"')
             return
         msg_body = parts[1].strip().strip('"')
-        users = load_users()
+        users = await loop.run_in_executor(None, load_users)
         if not users:
-            send_message(chat_id, 'Нет известных пользователей для рассылки')
+            await async_send_message(chat_id, 'Нет известных пользователей для рассылки')
             return
         sent = 0
         failed = []
@@ -1040,29 +1068,29 @@ def handle_text_message(update: Dict[str, Any]):
                 # skip owner to avoid duplicate
                 continue
             try:
-                send_message(uid, msg_body)
+                await async_send_message(uid, msg_body)
                 sent += 1
             except Exception as e:
                 print(f'mass send to {uid_str} failed: {e}')
                 failed.append(uid_str)
             # throttle between messages
             try:
-                time.sleep(MESSAGE_DELAY)
+                await asyncio.sleep(MESSAGE_DELAY)
             except Exception:
                 pass
-        send_message(chat_id, f'Рассылка завершена. Отправлено: {sent}/{total}. Ошибки: {len(failed)}')
+        await async_send_message(chat_id, f'Рассылка завершена. Отправлено: {sent}/{total}. Ошибки: {len(failed)}')
         return
 
     if text.startswith('/broadcast'):
         # only owner
         if user_id != OWNER_ID:
-            send_message(chat_id, 'Только владелец может запускать рассылку')
+            await async_send_message(chat_id, 'Только владелец может запускать рассылку')
             return
         # собрать подписки и отправить
-        subs = load_subscriptions()
-        schedules = load_schedules()
+        subs = await loop.run_in_executor(None, load_subscriptions)
+        schedules = await loop.run_in_executor(None, load_schedules)
         if not schedules:
-            send_message(chat_id, 'Нет расписаний для рассылки')
+            await async_send_message(chat_id, 'Нет расписаний для рассылки')
             return
         key = sorted(schedules.keys(), key=_key_to_dt, reverse=True)[0]
         groups = schedules[key].get('groups', {})
@@ -1078,42 +1106,43 @@ def handle_text_message(update: Dict[str, Any]):
                     short_g = g.split(' (')[0]
                     text_out = f'Расписание {short_g} ({key}):\n' + '\n'.join(format_row(r) for r in rows if r)
                     try:
-                        send_message(uid, text_out)
+                        await async_send_message(uid, text_out)
                         sent += 1
                     except Exception as e:
                         print(f'broadcast send to {uid} failed: {e}')
                 else:
                     try:
-                        send_message(uid, f'Расписания вашей группы {g} нету')
+                        await async_send_message(uid, f'Расписания вашей группы {g} нету')
                     except Exception as e:
                         print(f'broadcast missing group message to {uid} failed: {e}')
                     # отправляем оригинал (безопасно)
                     try:
-                        path = get_latest_original_path()
+                        path = await loop.run_in_executor(None, get_latest_original_path)
                     except Exception as e:
                         print(f'get_latest_original_path failed: {e}')
                         path = None
                     if path:
                         try:
-                            send_document(uid, path, caption='Оригинальный файл')
+                            await async_send_document(uid, path, caption='Оригинальный файл')
                             sent += 1
                         except Exception as e:
                             print(f'broadcast send document to {uid} failed: {e}')
                 # throttle between messages
                 try:
-                    time.sleep(MESSAGE_DELAY)
+                    await asyncio.sleep(MESSAGE_DELAY)
                 except Exception:
                     pass
-        send_message(chat_id, f'Рассылка завершена. Сообщений отправлено: {sent}')
+        await async_send_message(chat_id, f'Рассылка завершена. Сообщений отправлено: {sent}')
         return
 
     # fallback
-    send_message(chat_id, 'Неизвестная команда. Доступно: /list, /get <группа>, /subscribe <группа>, /unsubscribe <группа>')
+    await async_send_message(chat_id, 'Неизвестная команда. Доступно: /list, /get <группа>, /subscribe <группа>, /unsubscribe <группа>')
 
 
 # --- entry point for Yandex Cloud Function ---
 
-def handle_callback_query(update: Dict[str, Any]):
+async def handle_callback_query(update: Dict[str, Any]):
+    loop = asyncio.get_running_loop()
     cq = update.get('callback_query')
     if not cq:
         return
@@ -1128,44 +1157,44 @@ def handle_callback_query(update: Dict[str, Any]):
 
     if data.startswith('CBTOK:'):
         token = data.split(':',1)[1]
-        mapping = load_callback_map()
+        mapping = await loop.run_in_executor(None, load_callback_map)
         mapped = mapping.get(token)
         if mapped:
             print(f'resolved CBTOK {token} -> {mapped}')
             data = mapped
         else:
-            answer_callback_query(callback_id, text='Ошибка callback: токен не найден')
+            await async_answer_callback_query(callback_id, text='Ошибка callback: токен не найден')
             return
 
     print(f'handle_callback_query: user={userid} data={data} chat_id={chat_id} message_id={message_id}')
     try:
         if data.startswith('course:'):
             course = urllib.parse.unquote_plus(data.split(':',1)[1])
-            kb = build_groups_keyboard(course, page=0)
+            kb = await loop.run_in_executor(None, build_groups_keyboard, course, 0)
             txt = f'Группы — {course}'
             if chat_id and message_id:
-                edit_message_text(chat_id, message_id, txt, reply_markup=kb)
+                await async_edit_message_text(chat_id, message_id, txt, reply_markup=kb)
             else:
                 print(f'course callback: sending groups to user {userid} (no chat/message to edit)')
-                send_message(userid, txt, reply_markup=kb)
-            answer_callback_query(callback_id)
+                await async_send_message(userid, txt, reply_markup=kb)
+            await async_answer_callback_query(callback_id)
             return
 
         if data.startswith('current:'):
             # show date of the latest schedule
-            schedules = load_schedules()
+            schedules = await loop.run_in_executor(None, load_schedules)
             if not schedules:
-                answer_callback_query(callback_id, text='Нет загруженных расписаний')
+                await async_answer_callback_query(callback_id, text='Нет загруженных расписаний')
                 return
             latest_key = sorted(schedules.keys(), key=_key_to_dt, reverse=True)[0]
             # edit original message to show current schedule date and add button to go to courses
             txt = f'Последнее загруженное расписание: {latest_key}'
             kb = {'inline_keyboard': [[{'text': 'К курсам 🔙', 'callback_data': 'back:courses'}]]}
             if chat_id and message_id:
-                edit_message_text(chat_id, message_id, txt, reply_markup=kb)
+                await async_edit_message_text(chat_id, message_id, txt, reply_markup=kb)
             else:
-                send_message(userid, txt, reply_markup=kb)
-            answer_callback_query(callback_id, text=f'Последнее загруженное: {latest_key}')
+                await async_send_message(userid, txt, reply_markup=kb)
+            await async_answer_callback_query(callback_id, text=f'Последнее загруженное: {latest_key}')
             return
 
         if data == 'bells':
@@ -1173,24 +1202,24 @@ def handle_callback_query(update: Dict[str, Any]):
             kb = {'inline_keyboard': [[{'text': 'Понедельник', 'callback_data': 'bell:mon'}], [{'text': 'Вт, Ср, Чт, Пт', 'callback_data': 'bell:wd'}], [{'text': 'Суббота', 'callback_data': 'bell:sat'}], [{'text': 'К курсам 🔙', 'callback_data': 'back:courses'}]]}
             txt = 'Расписание звонков:'
             if chat_id and message_id:
-                edit_message_text(chat_id, message_id, txt, reply_markup=kb)
+                await async_edit_message_text(chat_id, message_id, txt, reply_markup=kb)
             else:
-                send_message(userid, txt, reply_markup=kb)
-            answer_callback_query(callback_id)
+                await async_send_message(userid, txt, reply_markup=kb)
+            await async_answer_callback_query(callback_id)
             return
 
         if data.startswith('groups:'):
             parts = data.split(':')
             course = urllib.parse.unquote_plus(parts[1])
             page = int(parts[2])
-            kb = build_groups_keyboard(course, page)
+            kb = await loop.run_in_executor(None, build_groups_keyboard, course, page)
             txt = f'Группы — {course} (страница {page+1})'
             if chat_id and message_id:
-                edit_message_text(chat_id, message_id, txt, reply_markup=kb)
+                await async_edit_message_text(chat_id, message_id, txt, reply_markup=kb)
             else:
                 print(f'groups callback: sending page {page} to user {userid} (no chat/message to edit)')
-                send_message(userid, txt, reply_markup=kb)
-            answer_callback_query(callback_id)
+                await async_send_message(userid, txt, reply_markup=kb)
+            await async_answer_callback_query(callback_id)
             return
 
         if data.startswith('group:'):
@@ -1200,13 +1229,13 @@ def handle_callback_query(update: Dict[str, Any]):
                 course = urllib.parse.unquote_plus(course_enc)
                 group = urllib.parse.unquote_plus(group_enc)
             except Exception:
-                answer_callback_query(callback_id, text='Ошибка данных')
+                await async_answer_callback_query(callback_id, text='Ошибка данных')
                 return
             full_name = f"{group} ({course})"
             print(f'group callback: full_name={full_name}')
-            schedules = load_schedules()
+            schedules = await loop.run_in_executor(None, load_schedules)
             if not schedules:
-                answer_callback_query(callback_id, text='Нет загруженных расписаний')
+                await async_answer_callback_query(callback_id, text='Нет загруженных расписаний')
                 return
             # collect keys (dates) where this group exists
             keys = []
@@ -1221,7 +1250,7 @@ def handle_callback_query(update: Dict[str, Any]):
                         break
             print(f'keys for group {group}: {keys}')
             if not keys:
-                answer_callback_query(callback_id, text='Группа не найдена в расписаниях')
+                await async_answer_callback_query(callback_id, text='Группа не найдена в расписаниях')
                 return
             # take up to 3 latest
             keys = keys[:3]
@@ -1233,29 +1262,29 @@ def handle_callback_query(update: Dict[str, Any]):
             kb['inline_keyboard'].append([{'text': 'К группам курса 🔙', 'callback_data': back_cb}])
             txt = f'Выберите дату расписания для {group} ({course}):'
             if chat_id and message_id:
-                edit_message_text(chat_id, message_id, txt, reply_markup=kb)
+                await async_edit_message_text(chat_id, message_id, txt, reply_markup=kb)
             else:
-                send_message(userid, txt, reply_markup=kb)
-            answer_callback_query(callback_id)
+                await async_send_message(userid, txt, reply_markup=kb)
+            await async_answer_callback_query(callback_id)
             return
 
         if data.startswith('back:courses'):
-            courses = get_courses_from_schedules()
-            kb = build_courses_keyboard(courses)
+            courses = await loop.run_in_executor(None, get_courses_from_schedules)
+            kb = await loop.run_in_executor(None, build_courses_keyboard, courses)
             # prepend user's favorites (compact, no delete buttons) to courses keyboard if present
             try:
-                fav_kb = build_favorites_compact_for_user(userid)
+                fav_kb = await loop.run_in_executor(None, build_favorites_compact_for_user, userid)
                 if fav_kb:
                     kb['inline_keyboard'] = fav_kb['inline_keyboard'] + kb.get('inline_keyboard', [])
             except Exception:
                 pass
             txt = 'Выберите курс:'
             if chat_id and message_id:
-                edit_message_text(chat_id, message_id, txt, reply_markup=kb)
+                await async_edit_message_text(chat_id, message_id, txt, reply_markup=kb)
             else:
                 # fallback: send as new message to user
-                send_message(userid, txt, reply_markup=kb)
-            answer_callback_query(callback_id)
+                await async_send_message(userid, txt, reply_markup=kb)
+            await async_answer_callback_query(callback_id)
             return
 
         if data.startswith('group_show:'):
@@ -1266,12 +1295,12 @@ def handle_callback_query(update: Dict[str, Any]):
                 group = urllib.parse.unquote_plus(group_enc)
                 date_key = urllib.parse.unquote_plus(date_enc)
             except Exception:
-                answer_callback_query(callback_id, text='Ошибка данных')
+                await async_answer_callback_query(callback_id, text='Ошибка данных')
                 return
-            schedules = load_schedules()
+            schedules = await loop.run_in_executor(None, load_schedules)
             sched = schedules.get(date_key)
             if not sched:
-                answer_callback_query(callback_id, text='Расписание не найдено')
+                await async_answer_callback_query(callback_id, text='Расписание не найдено')
                 return
             # find group full name
             groups = sched.get('groups', {})
@@ -1282,31 +1311,31 @@ def handle_callback_query(update: Dict[str, Any]):
                     found_name = gname
                     break
             if not found_name:
-                answer_callback_query(callback_id, text='Группа не найдена в выбранном расписании')
+                await async_answer_callback_query(callback_id, text='Группа не найдена в выбранном расписании')
                 return
             rows = groups[found_name]
             short_name = found_name.split(' (')[0]
             text_out = f'Расписание {short_name} ({date_key}):\n' + '\n'.join(format_row(r) for r in rows if r)
             # subscription + favorites buttons
             enc = urllib.parse.quote_plus(found_name)
-            subs = list_subscriptions(userid)
+            subs = await loop.run_in_executor(None, list_subscriptions, userid)
             is_sub = found_name in subs
             btn_text = 'Отписаться' if is_sub else 'Подписаться'
             cb_toggle = _make_callback(f'toggle_sub:{enc}')
             # favorite toggle
-            favs = list_favorites(userid)
+            favs = await loop.run_in_executor(None, list_favorites, userid)
             is_fav = found_name in favs
             btn_fav_text = 'Удалить из избранного' if is_fav else 'В избранное'
             cb_fav = _make_callback(f'fav_toggle:{enc}')
             back_cb = f'groups:{urllib.parse.quote_plus(course)}:0'
             kb = {'inline_keyboard': [[{'text': btn_text, 'callback_data': cb_toggle}, {'text': btn_fav_text, 'callback_data': cb_fav}], [{'text': 'К группам курса 🔙', 'callback_data': back_cb}]]}
             try:
-                send_message(userid, text_out, reply_markup=kb)
-                answer_callback_query(callback_id, text='Отправил расписание')
+                await async_send_message(userid, text_out, reply_markup=kb)
+                await async_answer_callback_query(callback_id, text='Отправил расписание')
             except Exception as e:
                 print(f'group_show: send_message failed: {e}')
                 try:
-                    answer_callback_query(callback_id, text='Ошибка при отправке расписания')
+                    await async_answer_callback_query(callback_id, text='Ошибка при отправке расписания')
                 except Exception:
                     pass
             return
@@ -1316,15 +1345,15 @@ def handle_callback_query(update: Dict[str, Any]):
                 encoded = data.split(':',1)[1]
                 group_full = urllib.parse.unquote_plus(encoded)
             except Exception:
-                answer_callback_query(callback_id, text='Ошибка данных')
+                await async_answer_callback_query(callback_id, text='Ошибка данных')
                 return
             # toggle for user
-            subs = list_subscriptions(userid)
+            subs = await loop.run_in_executor(None, list_subscriptions, userid)
             if group_full in subs:
-                unsubscribe(userid, group_full)
+                await loop.run_in_executor(None, unsubscribe, userid, group_full)
                 new_state = False
             else:
-                subscribe(userid, group_full)
+                await loop.run_in_executor(None, subscribe, userid, group_full)
                 new_state = True
             # update button in place
             btn_text = 'Отписаться' if new_state else 'Подписаться'
@@ -1343,8 +1372,8 @@ def handle_callback_query(update: Dict[str, Any]):
             if chat_id and message_id:
                 # keep same message text
                 msg_text = message.get('text') or ''
-                edit_message_text(chat_id, message_id, msg_text, reply_markup=kb)
-            answer_callback_query(callback_id, text='Статус подписки обновлён')
+                await async_edit_message_text(chat_id, message_id, msg_text, reply_markup=kb)
+            await async_answer_callback_query(callback_id, text='Статус подписки обновлён')
             return
 
         if data.startswith('fav_toggle:'):
@@ -1352,14 +1381,14 @@ def handle_callback_query(update: Dict[str, Any]):
                 encoded = data.split(':',1)[1]
                 group_full = urllib.parse.unquote_plus(encoded)
             except Exception:
-                answer_callback_query(callback_id, text='Ошибка данных')
+                await async_answer_callback_query(callback_id, text='Ошибка данных')
                 return
-            favs = list_favorites(userid)
+            favs = await loop.run_in_executor(None, list_favorites, userid)
             if group_full in favs:
-                remove_favorite(userid, group_full)
+                await loop.run_in_executor(None, remove_favorite, userid, group_full)
                 new_state = False
             else:
-                add_favorite(userid, group_full)
+                await loop.run_in_executor(None, add_favorite, userid, group_full)
                 new_state = True
             # update buttons in place: keep subscribe button as-is and toggle favorite text
             # try to extract course label
@@ -1372,10 +1401,10 @@ def handle_callback_query(update: Dict[str, Any]):
             else:
                 back_cb = 'back:courses'
                 back_text = 'К курсам 🔙'
-            subs = list_subscriptions(userid)
+            subs = await loop.run_in_executor(None, list_subscriptions, userid)
             is_sub = group_full in subs
             btn_text = 'Отписаться' if is_sub else 'Подписаться'
-            favs = list_favorites(userid)
+            favs = await loop.run_in_executor(None, list_favorites, userid)
             is_fav = group_full in favs
             btn_fav_text = 'Удалить из избранного' if is_fav else 'В избранное'
             cb_sub = _make_callback(f'toggle_sub:{urllib.parse.quote_plus(group_full)}')
@@ -1383,8 +1412,8 @@ def handle_callback_query(update: Dict[str, Any]):
             kb = {'inline_keyboard': [[{'text': btn_text, 'callback_data': cb_sub}, {'text': btn_fav_text, 'callback_data': cb_fav}], [{'text': back_text, 'callback_data': back_cb}]]}
             if chat_id and message_id:
                 msg_text = message.get('text') or ''
-                edit_message_text(chat_id, message_id, msg_text, reply_markup=kb)
-            answer_callback_query(callback_id, text='Статус избранного обновлён')
+                await async_edit_message_text(chat_id, message_id, msg_text, reply_markup=kb)
+            await async_answer_callback_query(callback_id, text='Статус избранного обновлён')
             return
 
         if data.startswith('fav_manage:remove:'):
@@ -1392,23 +1421,23 @@ def handle_callback_query(update: Dict[str, Any]):
                 _, _, encoded = data.split(':',2)
                 group_full = urllib.parse.unquote_plus(encoded)
             except Exception:
-                answer_callback_query(callback_id, text='Ошибка данных')
+                await async_answer_callback_query(callback_id, text='Ошибка данных')
                 return
-            remove_favorite(userid, group_full)
+            await loop.run_in_executor(None, remove_favorite, userid, group_full)
             # try to update favorites keyboard in place
             if chat_id and message_id:
-                kb = build_favorites_keyboard_for_user(userid)
+                kb = await loop.run_in_executor(None, build_favorites_keyboard_for_user, userid)
                 txt = 'Избранное:'
                 if kb:
-                    edit_message_text(chat_id, message_id, txt, reply_markup=kb)
+                    await async_edit_message_text(chat_id, message_id, txt, reply_markup=kb)
                 else:
-                    edit_message_text(chat_id, message_id, 'Избранное пусто', reply_markup=None)
-            answer_callback_query(callback_id, text='Группа удалена из избранного')
+                    await async_edit_message_text(chat_id, message_id, 'Избранное пусто', reply_markup=None)
+            await async_answer_callback_query(callback_id, text='Группа удалена из избранного')
             return
 
         if data.startswith('refresh:'):
-            answer_callback_query(callback_id, text='Обновление...')
-            send_message(userid, 'Для обновления загрузите новый файл расписания (только владелец).')
+            await async_answer_callback_query(callback_id, text='Обновление...')
+            await async_send_message(userid, 'Для обновления загрузите новый файл расписания (только владелец).')
             return
 
         if data.startswith('bell:'):
@@ -1425,16 +1454,16 @@ def handle_callback_query(update: Dict[str, Any]):
             }
             txt = bell_texts.get(which, 'Расписание звонков не найдено')
             try:
-                send_message(userid, txt)
-                answer_callback_query(callback_id, text='Отправил расписание звонков')
+                await async_send_message(userid, txt)
+                await async_answer_callback_query(callback_id, text='Отправил расписание звонков')
             except Exception as e:
                 print(f'failed to send bell schedule: {e}')
-                answer_callback_query(callback_id, text='Ошибка отправки')
+                await async_answer_callback_query(callback_id, text='Ошибка отправки')
             return
 
         if data == 'help':
-            answer_callback_query(callback_id)
-            send_message(userid, 'Выберите курс, затем группу. Можно подписаться на группу командой /subscribe <группа>.')
+            await async_answer_callback_query(callback_id)
+            await async_send_message(userid, 'Выберите курс, затем группу. Можно подписаться на группу командой /subscribe <группа>.')
             return
     except Exception as e:
         print(f'handle_callback_query exception: {e}')
@@ -1479,7 +1508,7 @@ async def handle_update_async(update):
             await loop.run_in_executor(None, record_user_from_update, update)
         except Exception as e:
             print(f'record_user_from_update failed: {e}')
-        await loop.run_in_executor(None, handle_callback_query, update)
+        await handle_callback_query(update)
         return
 
     # document? (owner uploads) — record user and handle
@@ -1488,7 +1517,7 @@ async def handle_update_async(update):
             await loop.run_in_executor(None, record_user_from_update, update)
         except Exception as e:
             print(f'record_user_from_update failed: {e}')
-        await loop.run_in_executor(None, handle_document_message, update)
+        await handle_document_message(update)
         return
 
     # photo with caption command? (owner can send photo with caption starting with /m)
@@ -1497,7 +1526,7 @@ async def handle_update_async(update):
             await loop.run_in_executor(None, record_user_from_update, update)
         except Exception as e:
             print(f'record_user_from_update failed: {e}')
-        await loop.run_in_executor(None, handle_photo_message, update)
+        await handle_photo_message(update)
         return
 
     # text message
@@ -1512,7 +1541,7 @@ async def handle_update_async(update):
         await loop.run_in_executor(None, record_user_from_update, update)
     except Exception as e:
         print(f'record_user_from_update failed: {e}')
-    await loop.run_in_executor(None, handle_text_message, update)
+    await handle_text_message(update)
 
 
 def handler(event, context):
