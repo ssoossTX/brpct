@@ -75,3 +75,12 @@ def list_keys(bucket_name: str, prefix: str = ''):
     except botocore.exceptions.ClientError:
         return []
     return keys
+
+
+def delete_key(bucket_name: str, key: str):
+    s3 = get_client()
+    try:
+        s3.delete_object(Bucket=bucket_name, Key=key)
+        return True
+    except Exception:
+        return False

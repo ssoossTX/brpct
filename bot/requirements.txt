@@ -3,5 +3,4 @@ openpyxl
 requests
 boto3
 python-dateutil
-aiohttp
-aioboto3
+Pillow

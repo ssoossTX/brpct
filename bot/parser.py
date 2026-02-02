@@ -234,7 +234,87 @@ def parse_schedule(xlsx_path: str) -> Dict[str, Any]:
             if pair_num is not None:
                 last_pair = pair_num
 
-    result = {"date": date, "course": course, "groups": groups}
+    # преобразуем groups в список курсов с звонками
+    courses = []
+    if course_rows:
+        # построим курсы из course_rows order
+        course_indices = [r for r, _ in course_rows] + [df.shape[0]]
+        for idx in range(len(course_rows)):
+            course_row = course_rows[idx][0]
+            course_label = course_rows[idx][1]
+            next_course_row = course_indices[idx + 1]
+            # выбрать группы для этого курса
+            course_groups = {k: v for k, v in groups.items() if k.endswith(f"({course_label})")}
+            # найти колонку звонков для курса
+            bells = []
+            bells_col = None
+            for c in range(df.shape[1]-1, -1, -1):
+                for r in range(course_row, min(next_course_row, course_row + 6)):
+                    v = str(df.iat[r, c]).strip()
+                    if v and 'звон' in v.lower():
+                        bells_col = c
+                        break
+                if bells_col is not None:
+                    break
+            # собрать звонки по парам (по тем же строкам, что и pair_rows)
+            # повторим логику поиска pair_rows для этого блока
+            pair_rows = []
+            groups_row_idx = None
+            for r in range(course_row + 1, min(next_course_row, course_row + 6)):
+                row_vals = [str(x) for x in df.iloc[r].tolist()]
+                if any('-' in v for v in row_vals if v and v.lower() != 'звонки'):
+                    groups_row_idx = r
+                    break
+            if groups_row_idx is not None:
+                for r in range(groups_row_idx + 1, next_course_row):
+                    row_text = ' '.join(str(x) for x in df.iloc[r].tolist()).lower()
+                    if 'пара' in row_text or pair_re.search(row_text):
+                        pair_rows.append(r)
+            # если нет, пропустим bells
+            if bells_col is not None and pair_rows:
+                for r in pair_rows:
+                    pair_num = None
+                    m = pair_re.search(str(df.iloc[r].tolist()))
+                    if m:
+                        pair_num = int(m.group(1))
+                    cell = str(df.iat[r, bells_col]).strip() if r < df.shape[0] else ''
+                    if not cell and r+1 < df.shape[0]:
+                        cell = str(df.iat[r+1, bells_col]).strip()
+                    times = []
+                    if cell:
+                        times = time_re.findall(cell)
+                    if pair_num is not None and times:
+                        bells.append({'pair': pair_num, 'times': times})
+            courses.append({'label': course_label, 'bells': bells, 'groups': course_groups})
+    else:
+        # fallback single-course
+        bells = []
+        bells_col = None
+        for c in range(df.shape[1]-1, -1, -1):
+            for r in range(0, min(10, df.shape[0])):
+                v = str(df.iat[r, c]).strip()
+                if v and 'звон' in v.lower():
+                    bells_col = c
+                    break
+            if bells_col is not None:
+                break
+        # pair_start_rows found earlier
+        for r in pair_start_rows:
+            pair_num = None
+            m = pair_re.search(str(df.iloc[r].tolist()))
+            if m:
+                pair_num = int(m.group(1))
+            cell = str(df.iat[r, bells_col]).strip() if bells_col is not None and r < df.shape[0] else ''
+            if not cell and bells_col is not None and r+1 < df.shape[0]:
+                cell = str(df.iat[r+1, bells_col]).strip()
+            times = []
+            if cell:
+                times = time_re.findall(cell)
+            if pair_num is not None and times:
+                bells.append({'pair': pair_num, 'times': times})
+        courses.append({'label': course or 'default', 'bells': bells, 'groups': groups})
+
+    result = {"date": date, "courses": courses}
     return result
 
 
